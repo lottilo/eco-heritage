@@ -1,3 +1,4 @@
+import { fetchLandmarks, LANDMARK_TILE_ZOOM, visibleTiles, type PlaceItem } from "./osm-places";
 import "leaflet/dist/leaflet.css";
 import "./style.css";
 import L from "leaflet";
@@ -48,28 +49,6 @@ interface Place extends Box {
 
 interface GeocodeResponse {
   results: Place[];
-}
-
-interface PlaceItem {
-  id: string;
-  title: string;
-  description: string;
-  category: string;
-  kind: string;
-  lat: number;
-  lng: number;
-  source: string;
-  license: string;
-  link: string;
-  wikidata: string | null;
-  wikipedia: string | null;
-}
-
-interface PlacesResponse {
-  returned: number;
-  stale: boolean;
-  truncated: boolean;
-  items: PlaceItem[];
 }
 
 /* ---------- Елементи на страницата ---------- */
@@ -220,17 +199,11 @@ function boxOf(b: L.LatLngBounds): Box {
   };
 }
 
-function boxAround(lat: number, lng: number, km: number): Box {
-  const dLat = km / 111;
-  const dLng = km / (111 * Math.cos((lat * Math.PI) / 180));
-  return { south: lat - dLat, north: lat + dLat, west: lng - dLng, east: lng + dLng };
-}
-
 /* ---------- Карта (започваме с цяла Европа) ---------- */
 const map = L.map("map").setView([52, 15], 4);
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 18,
-  attribution: "&copy; OpenStreetMap",
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
 }).addTo(map);
 
 // Твоята позиция и кръгът на радиуса не се групират
@@ -281,10 +254,10 @@ function addMarkers(items: Item[]): void {
 
 /* Последните действия, за да ги повторим при смяна на езика.
    rerunList: търсенето и резултатите. rerunMap: бутоните на картата.
-   rerunPlaces: забележителностите. */
+   Слоят със забележителности следва видимата област. */
 let rerunList: (() => Promise<void>) | null = null;
 let rerunMap: (() => Promise<void>) | null = null;
-let rerunPlaces: (() => Promise<void>) | null = null;
+let placesRequest: AbortController | undefined;
 let runId = 0; // за да игнорираме остарели отговори
 
 function showError(target: HTMLElement, error: unknown, withHint = false) {
@@ -293,7 +266,6 @@ function showError(target: HTMLElement, error: unknown, withHint = false) {
 }
 
 /* ---------- Забележителности (OpenStreetMap през нашия бекенд) ---------- */
-const MAX_PLACES_SPAN = 1.0; // същото ограничение като в бекенда
 const PLACES_PAGE = 12;
 const PLACE_CATEGORIES = new Set(["archaeology", "architecture", "religion", "history"]);
 
@@ -386,7 +358,8 @@ function renderPlaces(): void {
 }
 
 function clearPlaces(): void {
-  placesRun++; // отменя заявки, които още чакат
+  placesRun++;
+  placesRequest?.abort();
   placesCluster.clearLayers();
   placesListEl.replaceChildren();
   placesMoreEl.replaceChildren();
@@ -401,62 +374,51 @@ function syncPlacesVisibility(): void {
   else map.removeLayer(placesCluster);
 }
 
-async function loadPlaces(box: Box): Promise<void> {
-  rerunPlaces = () => loadPlaces(box);
+async function loadPlaces(): Promise<void> {
   clearPlaces();
   if (!showPlacesInput.checked) return;
-
   const category = placesCategory();
   if (category === false) return;
-
-  if (box.north - box.south > MAX_PLACES_SPAN || box.east - box.west > MAX_PLACES_SPAN) {
+  const box = boxOf(map.getBounds());
+  const tiles = map.getZoom() >= LANDMARK_TILE_ZOOM ? visibleTiles(box) : null;
+  if (!tiles) {
     placesStatus.textContent = t("placesTooBig");
     return;
   }
 
-  const id = ++placesRun;
+  const id = placesRun;
+  placesRequest = new AbortController();
   placesStatus.textContent = t("placesSearching");
-  const params = new URLSearchParams({
-    south: String(box.south),
-    north: String(box.north),
-    west: String(box.west),
-    east: String(box.east),
-    lang: getLang(),
-  });
-  if (category) params.set("category", category);
-
-  try {
-    const data = await getJson<PlacesResponse>(`/api/places?${params}`);
-    if (id !== placesRun) return;
-    placesAll = data.items;
-    placesShown = PLACES_PAGE;
-    for (const item of data.items) {
-      L.circleMarker([item.lat, item.lng], {
-        radius: 7, color: "#b45309", fillColor: "#d97706", fillOpacity: 0.8,
-      }).addTo(placesCluster).bindPopup(popupForPlace(item));
-    }
-    renderPlaces();
-    placesStatus.textContent = data.items.length
-      ? [
-          t("placesFound", { n: data.items.length }),
-          data.stale ? t("placesStale") : "",
-          data.truncated ? t("placesTruncated") : "",
-        ].filter(Boolean).join(" ")
-      : t("placesNone");
-  } catch (error) {
-    if (id !== placesRun) return;
-    placesStatus.textContent =
-      error instanceof ApiError && error.status === 422
-        ? t("placesTooBig")
-        : t("placesUnavailable");
+  const { items, failed } = await fetchLandmarks(tiles, getLang(), placesRequest.signal);
+  if (id !== placesRun) return;
+  if (failed === tiles.length) {
+    placesStatus.textContent = t("placesUnavailable");
+    return;
   }
+
+  placesAll = items.filter(item =>
+    (!category || category === item.category) &&
+    item.lat >= box.south && item.lat <= box.north &&
+    item.lng >= box.west && item.lng <= box.east
+  ).sort((a, b) => a.title.localeCompare(b.title, getLang()));
+  placesShown = PLACES_PAGE;
+  for (const item of placesAll) {
+    L.circleMarker([item.lat, item.lng], {
+      radius: 7, color: "#b45309", fillColor: "#d97706", fillOpacity: 0.8,
+    }).addTo(placesCluster).bindPopup(popupForPlace(item));
+  }
+  renderPlaces();
+  const status = placesAll.length ? t("placesFound", { n: placesAll.length }) : t("placesNone");
+  placesStatus.textContent = failed ? `${status} ${t("placesPartial")}` : status;
 }
 
 showPlacesInput.addEventListener("change", () => {
   syncPlacesVisibility();
-  if (showPlacesInput.checked) void rerunPlaces?.();
-  else clearPlaces();
+  void loadPlaces();
 });
+map.on("moveend", () => void loadPlaces());
+categorySel.addEventListener("change", () => void loadPlaces());
+clearBtn.addEventListener("click", () => void loadPlaces());
 
 /* ---------- Карта: около мен и в област ---------- */
 async function runNearby(lat: number, lng: number, km: number): Promise<void> {
@@ -468,7 +430,6 @@ async function runNearby(lat: number, lng: number, km: number): Promise<void> {
   L.circle([lat, lng], { radius: km * 1000, color: "#2e6b4a", fill: false, weight: 1 })
     .addTo(youLayer);
 
-  void loadPlaces(boxAround(lat, lng, km));
 
   mapStatus.textContent = t("searchingMap");
   try {
@@ -490,7 +451,6 @@ async function runArea(): Promise<void> {
   if (!yearsOk(mapStatus)) return;
   clearAll();
   const box = boxOf(map.getBounds());
-  void loadPlaces(box);
   mapStatus.textContent = t("searchingMap");
   try {
     const data = await area(box, ecoInput.checked);
@@ -679,7 +639,6 @@ function showAlternatives(places: Place[], chosen: Place): void {
       page = 1;
       rerunList = () => runPlace(p);
       showAlternatives(places, p);
-      void loadPlaces(p);
       void runPlace(p);
     });
     placeInfo.append(button);
@@ -693,8 +652,6 @@ async function submitSearch(): Promise<void> {
 
   if (!placeText) {
     rerunList = runSearch;
-    clearPlaces();
-    rerunPlaces = null;
     await runSearch();
     return;
   }
@@ -711,7 +668,6 @@ async function submitSearch(): Promise<void> {
     rerunList = () => runPlace(chosen);
     rerunMap = null; // картата вече показва резултатите от мястото
     showAlternatives(results, chosen);
-    void loadPlaces(chosen);
     await runPlace(chosen);
   } catch (error) {
     showError(statusEl, error, true);
@@ -769,9 +725,10 @@ document.querySelectorAll<HTMLButtonElement>(".lang button").forEach((button) =>
     // Повтаряме последните действия на новия език
     if (rerunList) void rerunList();
     if (rerunMap) void rerunMap();
-    if (rerunPlaces) void rerunPlaces();
+    void loadPlaces();
   });
 });
 
 refreshLanguage();
 syncPlacesVisibility();
+void loadPlaces();
